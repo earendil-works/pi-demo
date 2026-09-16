@@ -1,0 +1,19 @@
+{
+  "name": "pi-demo",
+  "version": "0.1.0",
+  "description": "Record polished product demos from inside pi: screen + webcam bubble + click-driven auto-zoom, exported small enough for socials.",
+  "keywords": ["pi-package", "screen-recording", "demo", "macos"],
+  "type": "module",
+  "license": "MIT",
+  "os": ["darwin"],
+  "files": ["extensions", "lib", "native/*.swift", "README.md"],
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": ["./extensions/demo.ts"]
+  }
+}
