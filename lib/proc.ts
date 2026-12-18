@@ -21,8 +21,10 @@ export function run(cmd: string, args: string[], opts: { timeoutMs?: number; inp
 }
 
 /** Resolve when the process exits. */
+const exited = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null;
+
 export function onExit(child: ChildProcess): Promise<number | null> {
-  if (child.exitCode !== null) return Promise.resolve(child.exitCode);
+  if (exited(child)) return Promise.resolve(child.exitCode);
   return new Promise((resolve) => child.once("exit", (code) => resolve(code)));
 }
 
@@ -31,10 +33,10 @@ export function onExit(child: ChildProcess): Promise<number | null> {
  * SIGTERM as "finish writing and exit" - SIGKILL would leave a headerless file.
  */
 export async function stopGracefully(child: ChildProcess | undefined, graceMs = 20_000): Promise<void> {
-  if (!child || child.exitCode !== null) return;
+  if (!child || exited(child)) return;
   child.kill("SIGTERM");
-  const exited = await Promise.race([onExit(child).then(() => true), sleep(graceMs).then(() => false)]);
-  if (!exited) child.kill("SIGKILL");
+  const done = await Promise.race([onExit(child).then(() => true), sleep(graceMs).then(() => false)]);
+  if (!done) child.kill("SIGKILL");
 }
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));

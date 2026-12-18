@@ -19,7 +19,7 @@ Then in pi: `/demo setup` — it checks ffmpeg, compiles the two Swift helpers, 
 
 | command | what |
 |---|---|
-| `/rec [screen] [--no-cam] [--sys] [--mic <name>]` | start. Screen is an index or a name fragment: `dell`, `mac`, `1` |
+| `/rec [screen] [--no-cam] [--sys] [--mic <name>]` | start. Screen is an index or a name fragment: `dell`, `mac`, `1`. Mic defaults to `auto` (this Mac's built-in mic); `--mic` overrides |
 | `/stop` | stop, print duration/sync/level checks, then compose with the saved preset |
 | `/compose [preset] [session] [flags]` | (re)compose. Defaults: latest session, saved preset. Flags: `--no-zoom --no-cam --corner bl --ring 4 --zoom 1.8 --max-mb 45 --mirror --lufs -14 --gain 12 --denoise --raw-audio` |
 | `/demo` | settings menu: screen, camera, mic, system audio, preset, auto-compose, bubble corner, ring, zoom |
@@ -54,7 +54,7 @@ H.264 High / yuv420p / AAC 128k / faststart. CRF 21 with a bitrate ceiling; if t
 | `audio.wav`, `mic.sync` | micrec | mic, drop-free, first-sample epoch |
 | `sys.wav`, `sys.sync` | micrec | BlackHole, only with `--sys` |
 | `mouse.log` | mouselog | clicks (normalised 0..1) for auto-zoom |
-| `sync.json` | recorder | first-packet epoch of every stream |
+| `sync.json` | recorder | first-packet epoch of every stream (rebuilt from the logs if a take was never stopped cleanly) |
 | `record.log`, `micrec.log` | | raw process output |
 | `demo-<preset>.mp4` | composer | the deliverable |
 
@@ -112,3 +112,10 @@ Each of these cost a real take. They're encoded in the code; listed here so nobo
 - **Devices start late** (0.3–1.8 s each, in sequence). Every stream records its first-sample epoch; compose trims to the latest start. Guessing was ~1 s off and flipped sign between runs.
 - **Bash 3.2** (macOS default) treats empty arrays as unbound under `set -u` and expands `$S` before a same-line `local S=… X=$S` assigns it. The supervisor is TypeScript now.
 - **The only mic is in the MacBook.** Sit within arm's reach, or plug in a real one and `--mic <name>`.
+- **`crop` evaluates `w`/`h` once, at configure time** (t = NaN). A time-varying crop never zooms, so for months every export had zero zoom without any error. Auto-zoom uses `zoompan`, which evaluates per frame.
+- **ffmpeg's expression parser stops at ~100 levels of nesting.** Nested `if()`s at 3 per zoom segment broke every take with 30+ clicks (`Failed to configure input pad`, then a 0-byte MP4). The zoom is now a flat sum of `clip()`-based smoothstep envelopes, with no nesting at any segment count.
+- **ffmpeg's last stderr lines are noise.** The cause comes first and then a cascade of `Terminating thread` lines. Errors now show the first lines, and expressions are truncated.
+- **Never pipe a capture process's stderr into pi.** That ties ffmpeg's life to pi's, and buffering every progress line grew to 40 MB+. stderr goes to `record.log`, with `-nostats`.
+- **A capture killed hard is unplayable as a plain MOV** (`moov atom not found`). That cost a 25-minute take, 19 GB. Recording uses fragmented MOV now, so a hard kill loses at most the last ~2 s.
+- **Children outlive pi.** One `mouselog` ran for 24 hours after pi went away. Children run in their own process group, get SIGTERM from a process-exit hook, and `mouselog`/`micrec` watch their parent: if pi is SIGKILLed they finish their files, and `mouselog` SIGTERMs ffmpeg. `~/Movies/demos/.active.json` lets the next pi start stop any leftovers and write the missing `sync.json`.
+- **`session_shutdown` also fires on `/new`, `/resume`, `/fork` and `/reload`**, not just quit, and it used to end the take. The recorder is now one per process and keeps recording across session switches. It only stops on quit.

@@ -1,6 +1,6 @@
 // micrec - drop-free microphone recorder with an exact first-sample epoch.
 //
-//   micrec --out audio.wav --sync mic.sync [--device "MacBook Air Microphone"]
+//   micrec --out audio.wav --sync mic.sync [--device "MacBook Air Microphone"] [--parent PID]
 //
 // Uses AVAudioEngine (the system audio graph), which never drops buffers -
 // unlike ffmpeg's avfoundation reader, which keeps a single buffer slot and
@@ -14,6 +14,7 @@ import Foundation
 var outPath = "audio.wav"
 var syncPath = ""
 var deviceName = ""
+var parentPid: pid_t = 0
 var args = Array(CommandLine.arguments.dropFirst())
 while !args.isEmpty {
     let a = args.removeFirst()
@@ -21,6 +22,7 @@ while !args.isEmpty {
     case "--out": outPath = args.removeFirst()
     case "--sync": syncPath = args.removeFirst()
     case "--device": deviceName = args.removeFirst()
+    case "--parent": parentPid = pid_t(args.removeFirst()) ?? 0
     default:
         FileHandle.standardError.write("micrec: unknown arg \(a)\n".data(using: .utf8)!)
         exit(2)
@@ -106,6 +108,11 @@ input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { buffer, when in
     if frames == 0 {
         // when.hostTime is the host time of the first frame in this buffer
         firstEpoch = epochAtStart + (hostToSeconds(when.hostTime) - hostAtStart)
+        // write the start NOW: if we are ever killed hard, compose can still sync
+        if !syncPath.isEmpty {
+            try? String(format: "MIC_START=%.6f\nMIC_RATE=%.0f\n", firstEpoch, fmt.sampleRate)
+                .write(toFile: syncPath, atomically: true, encoding: .utf8)
+        }
     }
     do { try f.write(from: buffer); frames += Int64(buffer.frameLength) } catch { }
 }
@@ -132,6 +139,16 @@ for sig in [SIGTERM, SIGINT, SIGHUP] {
     src.setEventHandler { finish() }
     src.resume()
     _ = Unmanaged.passRetained(src as AnyObject)   // keep alive
+}
+
+// Orphan guard: if pi dies without stopping us we get re-parented to launchd.
+// Finish the file cleanly instead of recording forever.
+if parentPid > 0 {
+    let timer = DispatchSource.makeTimerSource(queue: .main)
+    timer.schedule(deadline: .now() + 1, repeating: 1)
+    timer.setEventHandler { if getppid() != parentPid || kill(parentPid, 0) != 0 { finish() } }
+    timer.resume()
+    _ = Unmanaged.passRetained(timer as AnyObject)
 }
 
 do { try engine.start() } catch { fail("engine start failed: \(error)") }

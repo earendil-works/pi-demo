@@ -4,8 +4,8 @@
  */
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { audioDevice, listDevices } from "./devices.ts";
-import { NATIVE_BIN, NATIVE_SRC, ensureDir, nativeBin, which } from "./paths.ts";
+import { audioDevice, isAutoMic, listDevices } from "./devices.ts";
+import { NATIVE_BIN, NATIVE_SRC, ensureDir, which } from "./paths.ts";
 import { run } from "./proc.ts";
 
 export interface Check { ok: boolean; label: string; detail?: string; fix?: string }
@@ -27,11 +27,10 @@ export async function buildNative(name: (typeof NATIVES)[number]): Promise<Check
     : { ok: false, label: name, detail: r.stderr.split("\n").find((l) => /error/.test(l)) ?? "compile failed" };
 }
 
-/** Make sure both helpers exist; throws with the first failure. */
+/** Make sure both helpers exist and are not older than their source; throws with the first failure. */
 export async function ensureNatives(): Promise<void> {
   for (const n of NATIVES) {
-    if (nativeBin(n)) continue;
-    const c = await buildNative(n);
+    const c = await buildNative(n);              // no-op when the binary is current
     if (!c.ok) throw new Error(`${n}: ${c.detail}${c.fix ? ` (${c.fix})` : ""}`);
   }
 }
@@ -58,7 +57,7 @@ export async function runSetup(mic: string): Promise<Check[]> {
     checks.push({ ok: cams.length > 0, label: "camera", detail: cams.map((c) => c.name).join(", ") || "none", fix: cams.length ? undefined : "Privacy & Security > Camera" });
     const m = audioDevice(d, mic);
     checks.push(m
-      ? { ok: true, label: "mic", detail: m.name }
+      ? { ok: true, label: "mic", detail: isAutoMic(mic) ? `${m.name} (auto)` : m.name }
       : { ok: false, label: "mic", detail: `"${mic}" not found; have: ${d.audio.map((a) => a.name).join(", ")}`, fix: "/demo -> Mic, or --mic <name>" });
     checks.push(await inputVolumeCheck());
   }

@@ -8,7 +8,7 @@ export type Corner = "br" | "bl" | "tr" | "tl";
 export interface Settings {
   screen: string;          // display index or name fragment ("1", "dell", "mac")
   cam: boolean;
-  mic: string;             // audio device name fragment
+  mic: string;             // "auto" = this Mac's built-in mic, else a device name fragment
   systemAudio: boolean;
   preset: string;
   autoCompose: boolean;
@@ -20,7 +20,7 @@ export interface Settings {
 export const DEFAULTS: Settings = {
   screen: "mac",
   cam: true,
-  mic: "MacBook Air Microphone",
+  mic: "auto",
   systemAudio: false,
   preset: "x",
   autoCompose: true,

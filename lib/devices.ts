@@ -29,7 +29,23 @@ export const screenDevice = (d: Devices, n: number) => d.video.find((v) => v.nam
 export const cameraDevice = (d: Devices, name?: string) =>
   name ? d.video.find((v) => v.name.toLowerCase().includes(name.toLowerCase()))
        : d.video.find((v) => /camera/i.test(v.name) && !/desk view/i.test(v.name));
-export const audioDevice = (d: Devices, name: string) => d.audio.find((a) => a.name.toLowerCase().includes(name.toLowerCase()));
+export const audioDevice = (d: Devices, name: string) =>
+  isAutoMic(name) ? localMic(d) : d.audio.find((a) => a.name.toLowerCase().includes(name.toLowerCase()));
+
+/** "auto" (or empty) means: use this Mac's own microphone, whatever it's called. */
+export const isAutoMic = (name?: string) => !name || /^(auto|local|built-?in|default)$/i.test(name.trim());
+
+const VIRTUAL_MIC = /blackhole|soundflower|loopback|zoomaudio|teams audio|aggregate|virtual|iphone|ipad/i;
+
+/**
+ * The Mac's built-in mic ("MacBook Pro Microphone", "MacBook Air Microphone",
+ * "Built-in Microphone", ...). Falls back to the first real (non-virtual,
+ * non-Continuity) input so recording still works on desktops with a USB mic.
+ */
+export function localMic(d: Devices): Device | undefined {
+  return d.audio.find((a) => /(macbook|imac|mac mini|mac studio|built-?in).*microphone/i.test(a.name))
+      ?? d.audio.find((a) => !VIRTUAL_MIC.test(a.name));
+}
 
 /**
  * Displays in CoreGraphics order, which is also avfoundation's

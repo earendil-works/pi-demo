@@ -76,6 +76,29 @@ export function writeSync(session: string, info: SyncInfo): void {
 
 export function readSync(session: string): SyncInfo {
   const p = syncFile(session);
-  if (!existsSync(p)) return {};
-  try { return JSON.parse(readFileSync(p, "utf8")); } catch { return {}; }
+  if (existsSync(p)) {
+    try { return JSON.parse(readFileSync(p, "utf8")); } catch { /* rebuild below */ }
+  }
+  return recoverSync(session);
+}
+
+const readText = (p: string) => (existsSync(p) ? readFileSync(p, "utf8") : "");
+
+/**
+ * Rebuild sync info from the raw logs every capture process leaves behind.
+ * Used by stop(), and by compose for sessions that never got a clean stop
+ * (pi crashed or was killed mid-recording), which have no sync.json.
+ */
+export function recoverSync(session: string, hasCam = existsSync(join(session, "cam.mov"))): SyncInfo {
+  const starts = parseInputStarts(readText(join(session, "record.log")));
+  const mic = parseKeyValues(readText(join(session, "mic.sync")));
+  const sys = parseKeyValues(readText(join(session, "sys.sync")));
+  return {
+    screenStart: starts.get(0),
+    camStart: hasCam ? starts.get(1) : undefined,
+    micStart: mic.MIC_START,
+    micSeconds: mic.MIC_SECONDS,
+    sysStart: sys.MIC_START,
+    mouseT0: mouseT0(readText(join(session, "mouse.log"))),
+  };
 }

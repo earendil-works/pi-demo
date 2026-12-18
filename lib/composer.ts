@@ -9,7 +9,7 @@
  * shortest=1 on the filter that consumes them, or the encode never ends.
  *   - social presets with hard size caps; falls back to 2-pass to hit them
  */
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { spawn } from "node:child_process";
 import { need } from "./paths.ts";
@@ -60,6 +60,8 @@ export const COMPOSE_DEFAULTS: ComposeOptions = {
 export interface ComposeResult {
   out: string; mb: number; durationSec: number; segments: number;
   twoPass: boolean; vkbps: number; capMb?: number;
+  /** The cap was unreachable even at the minimum bitrate (very long take, tiny cap). */
+  overCap?: boolean;
   trims: { screen: number; cam: number; audio: number; clickShift: number };
   audio?: AudioReport;
 }
@@ -107,15 +109,19 @@ export async function compose(session: string, o: ComposeOptions, onProgress?: (
   // ---- filter graph
   const { w: W, h: H, fps: F } = preset;
   const graph: string[] = [];
-  let crop = "";
+  const pad = `pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=0x0d0d0f,setsar=1`;
   if (segs.length) {
+    // zoompan, not crop: crop evaluates w/h ONCE at configure time (t=NaN),
+    // so a time-varying crop never zooms at all.
+    const [fw, fh] = fitEven(sw, sh, W, H);
     const [z, cx, cy] = zoomExprs(segs, o.zoom, o.ramp);
-    crop = `crop=w='iw/(${z})':h='ih/(${z})'` +
-           `:x='clip((${cx})*iw-(iw/(${z}))/2,0,iw-iw/(${z}))'` +
-           `:y='clip((${cy})*ih-(ih/(${z}))/2,0,ih-ih/(${z}))':exact=1,`;
+    graph.push(`[0:v]fps=${F},setsar=1,zoompan=z='${z}'` +
+               `:x='clip((${cx})*iw-iw/zoom/2,0,iw-iw/zoom)'` +
+               `:y='clip((${cy})*ih-ih/zoom/2,0,ih-ih/zoom)'` +
+               `:d=1:fps=${F}:s=${fw}x${fh},${pad}[scr]`);
+  } else {
+    graph.push(`[0:v]fps=${F},scale=${W}:${H}:force_original_aspect_ratio=decrease:flags=lanczos,${pad}[scr]`);
   }
-  graph.push(`[0:v]${crop}fps=${F},scale=${W}:${H}:force_original_aspect_ratio=decrease:flags=lanczos,` +
-             `pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=0x0d0d0f,setsar=1[scr]`);
 
   const inputs: string[] = ["-ss", trims.screen.toFixed(3), "-i", screen];
   let next = 1;
@@ -168,7 +174,7 @@ export async function compose(session: string, o: ComposeOptions, onProgress?: (
   let vkbps = preset.kbps, twoPass = false;
   if (capMb) {
     const budget = ((capMb * 8192) / dur - (hasAudio ? akbps : 0)) * 0.97;
-    if (budget < vkbps) { vkbps = Math.max(500, Math.floor(budget)); twoPass = true; }
+    if (budget < vkbps) { vkbps = Math.max(150, Math.floor(budget)); twoPass = true; }
   }
 
   const base = ["-hide_banner", "-y", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
@@ -182,11 +188,17 @@ export async function compose(session: string, o: ComposeOptions, onProgress?: (
        [...base, ...rate, "-preset", "slow", "-pass", "2", "-passlogfile", passlog, out]]
     : [[...base, "-crf", String(o.crf), "-preset", "slow", "-maxrate", `${vkbps}k`, "-bufsize", `${vkbps * 2}k`, out]];
 
-  for (let i = 0; i < cmds.length; i++) {
-    await runWithProgress(ffmpeg, cmds[i], dur, (p) => onProgress?.((i + p) / cmds.length));
+  try {
+    for (let i = 0; i < cmds.length; i++) {
+      await runWithProgress(ffmpeg, cmds[i], dur, (p) => onProgress?.((i + p) / cmds.length));
+    }
+  } catch (e) {
+    rmSync(out, { force: true });     // never leave a 0-byte "result" behind
+    throw e;
   }
   const mb = statSync(out).size / 1048576;
-  return { out, mb, durationSec: dur, segments: segs.length, twoPass, vkbps, capMb, trims, audio: audioReport };
+  const overCap = capMb !== undefined && mb > capMb;
+  return { out, mb, overCap, durationSec: dur, segments: segs.length, twoPass, vkbps, capMb, trims, audio: audioReport };
 }
 
 // ---------------------------------------------------------------- audio levels
@@ -314,20 +326,37 @@ function buildSegments(clicks: Click[], mergeGap: number, hold: number, ramp: nu
   return [];
 }
 
-const ease = (u: string) => `(${u})*(${u})*(3-2*(${u}))`;
 const f3 = (n: number) => n.toFixed(3);
+/** smoothstep of a 0..1-clamped ramp starting at `t0`. */
+const step = (t0: number, ramp: number) => {
+  const u = `clip((it-${f3(t0)})/${f3(ramp)},0,1)`;
+  return `${u}*${u}*(3-2*${u})`;
+};
 
-/** Piecewise z(t), cx(t), cy(t) as nested ffmpeg if() expressions. */
+/**
+ * z(t), cx(t), cy(t) for zoompan (`it` = input time in seconds).
+ *
+ * FLAT sums, never nested if()s: ffmpeg's expression parser gives up at ~100
+ * levels of nesting, and the old 3-ifs-per-segment form failed outright on
+ * any take with ~30+ zoom segments. Segments never overlap (buildSegments
+ * merges them), so each envelope is 0 outside its own [a,d] and they add.
+ *   envelope = step(a) - step(c): 0 -> ease up -> 1 (hold) -> ease down -> 0
+ */
 function zoomExprs(segs: Segment[], Z: number, ramp: number): [string, string, string] {
-  let z = "1", cx = "0.5", cy = "0.5";
-  for (const [a, b, c, d, px, py] of [...segs].reverse()) {
-    const uIn = `(t-${f3(a)})/${f3(ramp)}`, uOut = `(t-${f3(c)})/${f3(ramp)}`;
-    const zin = `1+${(Z - 1).toFixed(4)}*${ease(uIn)}`, zout = `${Z.toFixed(4)}-${(Z - 1).toFixed(4)}*${ease(uOut)}`;
-    z = `if(between(t,${f3(a)},${f3(b)}),${zin},if(between(t,${f3(b)},${f3(c)}),${Z.toFixed(4)},if(between(t,${f3(c)},${f3(d)}),${zout},${z})))`;
-    cx = `if(between(t,${f3(a)},${f3(d)}),${px.toFixed(4)},${cx})`;
-    cy = `if(between(t,${f3(a)},${f3(d)}),${py.toFixed(4)},${cy})`;
-  }
+  const env = segs.map(([a, , c]) => `(${step(a, ramp)}-${step(c, ramp)})`);
+  const inside = segs.map(([a, , , d]) => `gte(it,${f3(a)})*lt(it,${f3(d)})`);
+  const z = `1+${(Z - 1).toFixed(4)}*(${env.join("+")})`;
+  // jump the centre at segment start: zoom is still 1 there, so it is invisible
+  const cx = `0.5+${segs.map((s, i) => `${inside[i]}*${(s[4] - 0.5).toFixed(4)}`).join("+")}`;
+  const cy = `0.5+${segs.map((s, i) => `${inside[i]}*${(s[5] - 0.5).toFixed(4)}`).join("+")}`;
   return [z, cx, cy];
+}
+
+/** Largest even WxH with the source aspect that fits inside the frame. */
+function fitEven(sw: number, sh: number, W: number, H: number): [number, number] {
+  if (!sw || !sh) return [W, H];
+  const k = Math.min(W / sw, H / sh);
+  return [Math.max(2, Math.floor((sw * k) / 2) * 2), Math.max(2, Math.floor((sh * k) / 2) * 2)];
 }
 
 // ---------------------------------------------------------------- bubble art
@@ -389,9 +418,22 @@ function runWithProgress(ffmpeg: string, args: string[], totalSec: number, onPro
       }
     });
     child.stderr.on("data", (d: Buffer) => (err += d));
-    child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}:\n${err.trim().split("\n").slice(-6).join("\n")}`))));
+    child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}:\n${summarizeFfmpegError(err)}`))));
     child.on("error", reject);
   });
+}
+
+/**
+ * ffmpeg reports the root cause FIRST and then a cascade of "Terminating
+ * thread" / "Could not open encoder" noise; lines can also embed a 40 KB
+ * filter expression. Keep the causes, drop the cascade, cap line length.
+ */
+export function summarizeFfmpegError(stderr: string): string {
+  const noise = /Terminating thread|Task finished with error|Could not open encoder before EOF|Nothing was written into output|Error reinitializing filters|Conversion failed/;
+  const lines = stderr.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const causes = lines.filter((l) => !noise.test(l));
+  const pick = (causes.length ? causes : lines).slice(0, 6);
+  return pick.map((l) => (l.length > 240 ? `${l.slice(0, 200)} … ${l.slice(-30)}` : l)).join("\n");
 }
 
 export const shortSession = (session: string) => basename(session);

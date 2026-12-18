@@ -13,16 +13,23 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { basename } from "node:path";
 import { COMPOSE_DEFAULTS, PRESETS, compose, type ComposeOptions, type ComposeResult } from "../lib/composer.ts";
-import { describeDisplay, listDevices, listDisplays, resolveScreen, type Display } from "../lib/devices.ts";
-import { Recorder, latestSession, type StopReport } from "../lib/recorder.ts";
+import { describeDisplay, listDevices, listDisplays, localMic, resolveScreen, type Display } from "../lib/devices.ts";
+import { Recorder, latestSession, reapOrphans, type StopReport } from "../lib/recorder.ts";
 import { type Corner, type Settings, loadSettings, saveSettings } from "../lib/settings.ts";
 import { formatChecks, runSetup } from "../lib/setup.ts";
 
 const CORNERS: Corner[] = ["br", "bl", "tr", "tl"];
 const PRESET_NAMES = Object.keys(PRESETS);
 
+/**
+ * One recorder per pi PROCESS, not per extension instance: /new, /resume,
+ * /fork and /reload tear the extension down and build a fresh one, and a
+ * recording must survive that instead of being cut off mid-take.
+ */
+const g = globalThis as typeof globalThis & { __piDemoRecorder?: Recorder; __piDemoReaped?: boolean };
+const recorder = (g.__piDemoRecorder ??= new Recorder());
+
 export default function (pi: ExtensionAPI) {
-  const recorder = new Recorder();
   let settings: Settings = loadSettings();
   let ticker: ReturnType<typeof setInterval> | undefined;
   let displayCache: Display[] = [];
@@ -39,16 +46,29 @@ export default function (pi: ExtensionAPI) {
   // ---------------------------------------------------------------- core actions
   interface StartOverrides { screen?: string; cam?: boolean; mic?: string; systemAudio?: boolean }
 
+  const recLabel = () => {
+    const o = recorder.opts;
+    if (!o) return "";
+    const where = displayCache[o.screen]?.name ?? `screen ${o.screen}`;
+    return `· ${where}${o.cam ? " · cam" : ""} · mic${o.systemAudio ? "+sys" : ""}`;
+  };
+  const bindCrash = (ctx: ExtensionContext) => {
+    recorder.onCrash = (msg) => {
+      stopTicker(); status(ctx, "⚠ REC stopped - /stop to save");
+      if (ctx.hasUI) ctx.ui.notify(`demo: ${msg}\nRun /stop to save what was captured.`, "error");
+    };
+  };
+
   async function doStart(ctx: ExtensionContext, ov: StartOverrides): Promise<string> {
     if (recorder.running) throw new Error(`already recording ${basename(recorder.session!)} - /stop first`);
     status(ctx, "● starting…");
+    bindCrash(ctx);
     try {
       displayCache = await listDisplays();
       const screen = resolveScreen(ov.screen ?? settings.screen, displayCache);
       const opts = { screen, cam: ov.cam ?? settings.cam, mic: ov.mic ?? settings.mic, systemAudio: ov.systemAudio ?? settings.systemAudio };
       const session = await recorder.start(opts);
-      const where = displayCache[screen]?.name ?? `screen ${screen}`;
-      startTicker(ctx, `· ${where}${opts.cam ? " · cam" : ""} · mic${opts.systemAudio ? "+sys" : ""}`);
+      startTicker(ctx, recLabel());
       return session;
     } catch (e) { status(ctx, undefined); throw e; }
   }
@@ -171,8 +191,9 @@ export default function (pi: ExtensionAPI) {
         case "Camera": settings.cam = !settings.cam; break;
         case "Mic": {
           const d = await listDevices();
-          const c = await ctx.ui.select("Microphone", d.audio.map((a) => a.name));
-          if (c) settings.mic = c;
+          const auto = `auto (local mic: ${localMic(d)?.name ?? "none found"})`;
+          const c = await ctx.ui.select("Microphone", [auto, ...d.audio.map((a) => a.name)]);
+          if (c) settings.mic = c === auto ? "auto" : c;
           break;
         }
         case "System audio": settings.systemAudio = !settings.systemAudio; break;
@@ -202,7 +223,7 @@ export default function (pi: ExtensionAPI) {
       action: StringEnum(["start", "stop", "status"] as const),
       screen: Type.Optional(Type.String({ description: "display name fragment or index, e.g. 'dell', 'mac', '1'" })),
       cam: Type.Optional(Type.Boolean({ description: "include webcam bubble (default from settings)" })),
-      mic: Type.Optional(Type.String({ description: "microphone name fragment" })),
+      mic: Type.Optional(Type.String({ description: "microphone name fragment; omit to use the Mac's local built-in mic" })),
       systemAudio: Type.Optional(Type.Boolean({ description: "also capture system audio via BlackHole" })),
       compose: Type.Optional(Type.Boolean({ description: "on stop: compose immediately (default from settings)" })),
     }),
@@ -249,10 +270,26 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  // ---------------------------------------------------------------- safety
-  pi.on("session_shutdown", async () => {
+  // ---------------------------------------------------------------- lifecycle
+  pi.on("session_start", async (_event, ctx) => {
+    if (recorder.running) {                              // carried over from before /new, /resume, /reload
+      bindCrash(ctx);
+      if (recorder.crashed) status(ctx, "⚠ REC stopped - /stop to save");
+      else startTicker(ctx, recLabel());
+      return;
+    }
+    if (g.__piDemoReaped) return;
+    g.__piDemoReaped = true;
+    // a previous pi died mid-recording: stop its leftovers so the files are finalised
+    reapOrphans().then((r) => {
+      if (r && ctx.hasUI) ctx.ui.notify(`demo: recovered interrupted recording ${basename(r.session)}${r.killed ? ` (stopped ${r.killed} leftover process${r.killed === 1 ? "" : "es"})` : ""} - /compose ${basename(r.session)}`, "warning");
+    }).catch(() => { /* best effort */ });
+  });
+
+  pi.on("session_shutdown", async (event) => {
     stopTicker();
-    if (recorder.running) await recorder.stop(true);   // save what we have, skip measurements
+    if (event.reason !== "quit") return;                 // session switch / reload: keep recording
+    if (recorder.running) await recorder.stop(true);     // pi is exiting: save what we have, skip measurements
   });
 }
 
@@ -315,7 +352,8 @@ function formatReport(r: StopReport): string {
 function formatCompose(r: ComposeResult): string {
   const rate = r.twoPass ? `2-pass ${r.vkbps}k to fit ${r.capMb} MB` : `CRF`;
   const head = `${r.out}\n${r.mb.toFixed(1)} MB · ${r.durationSec.toFixed(0)}s · ${r.segments} zoom${r.segments === 1 ? "" : "s"} · ${rate} · trimmed screen ${r.trims.screen.toFixed(2)}s / cam ${r.trims.cam.toFixed(2)}s / audio ${r.trims.audio.toFixed(2)}s`;
-  return r.audio ? `${head}\naudio: ${formatAudio(r.audio)}` : head;
+  const cap = r.overCap ? `\n!! ${r.mb.toFixed(1)} MB is over the ${r.capMb} MB cap even at the minimum bitrate - trim the take or pick a larger --max-mb` : "";
+  return (r.audio ? `${head}\naudio: ${formatAudio(r.audio)}` : head) + cap;
 }
 
 function formatAudio(a: NonNullable<ComposeResult["audio"]>): string {
